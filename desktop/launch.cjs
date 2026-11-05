@@ -73,7 +73,7 @@ async function syncWindow(client, state, db, shared) {
   }
   if (!state.reported && await evaluate('globalThis.__cst.count()')) {
     state.reported = true;
-    console.log('已在当前窗口的任务行加入「+ 标签」。');
+    console.log('已在当前窗口的任务标题左侧加入标签入口。');
   }
 }
 function debugEndpoint(child) {
