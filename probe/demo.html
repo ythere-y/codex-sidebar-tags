@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>同名任务标签验证</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+  body { max-width: 38rem; margin: 8vh auto; padding: 1rem; }
+  h1 { font-size: 1.65rem; } h2 { font-size: 1rem; margin-bottom: .5rem; }
+  section { padding: .25rem 1rem 1rem; border: 1px solid GrayText; border-radius: .5rem; margin: 1rem 0; }
+  button { font: inherit; margin: .25rem .25rem .25rem 0; }
+</style>
+<h1>同名任务标签验证</h1>
+<p>这两个模拟任务各有独立 ID。给第一个改名，或把两个任务对调，观察标签跟着哪一行走。</p>
+<section><h2>普通任务</h2><div id="regular"></div></section>
+<section data-app-action-sidebar-project-list-id="demo"><h2>项目任务</h2><div id="project"></div></section>
+<button id="rename">给任务 A 改名</button>
+<button id="swap">交换分组</button>
+<button id="stop">停用探针</button>
+<p id="status" role="status"></p>
+<script src="sidebar.js"></script>
+<script>
+  const regular = document.getElementById('regular');
+  const project = document.getElementById('project');
+  function makeRow(group, id, label) {
+    const row = document.createElement('div');
+    for (const [key, value] of Object.entries({ row: '', kind: 'local', id: 'local:' + id, 'host-id': 'localhost' })) {
+      row.setAttribute('data-app-action-sidebar-thread-' + key, value);
+    }
+    const title = document.createElement('span');
+    title.setAttribute('data-thread-title', '');
+    title.textContent = '调研记录';
+    row.append(title);
+    group.append(row);
+    codexSidebarTagProbe.mark(row, id, label);
+    return title;
+  }
+  const titleA = makeRow(regular, '00000000-0000-4000-8000-000000000001', '量化');
+  makeRow(project, '00000000-0000-4000-8000-000000000002', '资料');
+  document.getElementById('rename').onclick = () => {
+    titleA.textContent = titleA.textContent === '调研记录' ? '回测记录' : '调研记录';
+  };
+  document.getElementById('swap').onclick = () => {
+    const fromProject = project.firstElementChild;
+    project.append(regular.firstElementChild);
+    regular.append(fromProject);
+  };
+  document.getElementById('stop').onclick = event => {
+    codexSidebarTagProbe.stop();
+    event.currentTarget.disabled = true;
+    document.getElementById('status').textContent = '探针已停用。刷新页面可重新运行。';
+  };
+</script>
+</html>

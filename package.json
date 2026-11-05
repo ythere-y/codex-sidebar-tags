@@ -1,0 +1,7 @@
+{
+  "name": "codex-sidebar-tags",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": { "test": "node --test test/*.test.cjs" },
+  "devDependencies": { "jsdom": "26.0.0" }
+}
