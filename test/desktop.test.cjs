@@ -1,0 +1,107 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync, mkdtempSync, rmSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { JSDOM } = require('jsdom');
+const { openTags } = require('../desktop/storage.cjs');
+
+const host = 'localhost';
+const id = '00000000-0000-4000-8000-000000000001';
+const other = '00000000-0000-4000-8000-000000000002';
+const change = (add, remove = []) => ({ host, id, add, remove });
+test('SQLite preserves labels after reopen, scopes by host, merges deltas and handles retries', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'sidebar-tags-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'tags.sqlite');
+  const first = openTags(file);
+  first.apply(change(['量化', '待办']));
+  first.close();
+  const db = openTags(file);
+  t.after(() => db.close());
+  db.apply(change(['资料']));
+  db.apply(change(['资料']));
+  db.apply(change([], ['待办']));
+  db.apply({ ...change(['其他']), host: 'other' });
+  assert.deepEqual(db.rows().filter(r => r.host === host).map(r => r.tag).sort(), ['资料','量化']);
+  assert.throws(() => db.apply(change(['正常', ''])));
+  assert.equal(db.rows().filter(r => r.host).length, 3);
+});
+test('row editor saves only to its original identity and supported rows; cleanup restores the sidebar', async t => {
+  const dom = new JSDOM('<aside data-app-action-sidebar-scroll></aside>', { runScripts: 'outside-only' });
+  const w = dom.window, doc = w.document, db = openTags(':memory:');
+  t.after(() => { w.__cst?.stop(); w.close(); db.close(); });
+  const scope = doc.querySelector('aside');
+  function row(task, kind = 'local') {
+    const r = doc.createElement('div');
+    r.setAttribute('data-app-action-sidebar-thread-row','');
+    r.setAttribute('data-app-action-sidebar-thread-kind',kind);
+    r.setAttribute('data-app-action-sidebar-thread-id','local:' + task);
+    r.setAttribute('data-app-action-sidebar-thread-host-id',host);
+    r.innerHTML = '<span data-thread-title>同名任务</span>';
+    scope.append(r);
+    return r;
+  }
+  const a = row(id), b = row(other), unsupported = row(id, 'remote');
+  const install = w.eval(readFileSync(join(__dirname,'../desktop/renderer.js'),'utf8'));
+  install();
+  const flush = () => new Promise(ok => setTimeout(ok, 0));
+  const button = r => r.querySelector('[data-cst-edit]');
+  assert.ok(button(a)); assert.equal(button(unsupported), null);
+  let activated = false; a.onclick = () => { activated = true; };
+  button(a).click();
+  doc.querySelector('[data-cst-editor] input[type=text]').value = '量化';
+  doc.querySelector('[data-cst-editor] form').dispatchEvent(new w.Event('submit',{cancelable:true}));
+  const pending = w.__cst.poll();
+  db.apply(pending.change);
+  w.__cst.update(db.rows(), pending.token);
+  assert.equal(activated,false); assert.match(button(a).textContent,/量化/);
+  assert.doesNotMatch(button(b).textContent,/量化/);
+  button(a).click();
+  a.setAttribute('data-app-action-sidebar-thread-id','local:' + other);
+  await flush();
+  assert.equal(doc.querySelector('[data-cst-editor]'), null);
+  assert.doesNotMatch(button(a).textContent,/量化/);
+  w.__cst.stop();
+  assert.equal(scope.querySelector('[data-cst-edit]'),null);
+});
+
+test('desktop attach transfers a real editor save through SQLite, restores after reload, filters and clears', async t => {
+  const { syncWindow, isHost } = require('../desktop/launch.cjs');
+  const db = openTags(':memory:');
+  const dom = new JSDOM('<aside data-app-action-sidebar-scroll></aside>',{url:'app://-/index.html',runScripts:'outside-only'});
+  const w = dom.window, doc = w.document;
+  t.after(() => { w.__cst?.stop(); w.close(); db.close(); });
+  for (const task of [id,other]) {
+    const row = doc.createElement('div');
+    for (const [k,v] of Object.entries({row:'',kind:'local',id:'local:'+task,'host-id':host})) row.setAttribute('data-app-action-sidebar-thread-'+k,v);
+    row.innerHTML = '<span data-thread-title>同名</span>'; doc.querySelector('aside').append(row);
+  }
+  const calls = [], client = { async send(method, params) {
+    calls.push(method);
+    if (method === 'Page.getFrameTree') return { frameTree:{frame:{url:w.location.href,id:'main'}} };
+    if (method === 'Page.createIsolatedWorld') return {executionContextId:5};
+    if (method === 'Runtime.evaluate') {
+      assert.equal(params.contextId,5);
+      return {result:{value:w.eval(params.expression)}};
+    }
+    throw Error(method);
+  }};
+  const state = {session:'fixture',revision:-1}, shared = {revision:0};
+  const tick = () => syncWindow(client,state,db,shared);
+  await tick();
+  doc.querySelector('[data-cst-edit]').click();
+  doc.querySelector('dialog input[type=text]').value = '回测';
+  doc.querySelector('form').dispatchEvent(new w.Event('submit',{cancelable:true}));
+  await tick();
+  assert.equal(db.rows()[0].tag,'回测');
+  w.__cst.stop(); await tick();
+  const select = doc.querySelector('select'); select.value='回测'; select.dispatchEvent(new w.Event('change'));
+  assert.equal(doc.querySelectorAll('[data-cst-hidden]').length,1);
+  select.value=''; select.dispatchEvent(new w.Event('change'));
+  assert.equal(doc.querySelectorAll('[data-cst-hidden]').length,0);
+  assert.equal(isHost('https://chatgpt.com'),false);
+  assert.equal(isHost('app://fs/@fs/foo'),false);
+  assert.equal(isHost('app://-:1/index.html'),false);
+  assert.ok(calls.includes('Page.createIsolatedWorld'));
+});
