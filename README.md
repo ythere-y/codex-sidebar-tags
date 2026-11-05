@@ -1,29 +1,28 @@
 # Codex Sidebar Tags
 
-给 Codex 桌面端原侧栏的任务添加手动标签。当前提供 macOS 任务行识别原型，标签仅在本次验证期间保留。
+macOS 桌面增强工具。在 Codex 原侧栏的本地任务标题右边添加「+ 标签」，点击即可勾选已有标签、创建新标签或取消关联。标签保存在本机 SQLite；同名任务按 host ID 与任务 UUID 区分。
 
-## 试用同名任务演示
+## 在 Mac 上试用
 
-下载此分支，在项目目录运行 `open probe/demo.html`，或双击该文件。页面会给两个同名模拟任务分别显示“量化”和“资料”。点击改名、交换分组和停用，可以观察标签的归属及清理。演示可离线运行，使用与桌面验证相同的 [探针](probe/sidebar.js)。
+1. 下载本分支，保留文件夹结构。保存手头工作，在 ChatGPT 桌面端按 ⌘Q 完全退出。
+2. 在项目目录运行 `zsh Sidebar-Tags.command`。启动器优先使用应用自带的 Node，无需运行 npm install。它启动同一份 ChatGPT.app，请保持终端窗口打开。
+3. 展开有本地任务的项目，观察任务右侧的「+ 标签」。勾选已有标签或输入新标签，点击「保存」。再次打开可取消勾选。「全部标签 · 已加载任务」下拉框可筛选当前挂载的可识别任务。宿主未提供标识的行保持可见。
+4. 退出时先用 ⌘Q 关闭应用。下次用同一个启动器打开可恢复标签。直接从「应用程序」启动可回到官方界面。
 
-## 在真实侧栏核对身份
+启动器为这次应用进程打开随机回环调试端口，直到应用退出。它从自己启动的进程接收地址，只对应用内部主渲染页面加载增强脚本。保持本机调试权限的范围是这一方案的取舍。应用签名和安装包无需修改。Ctrl+C 会终止本次启动的应用，建议先保存工作。数据文件为 `~/Library/Application Support/codex-sidebar-tags/tags.sqlite`。
 
-目标宿主为 ChatGPT.app 26.1029.61003。此路径需要能打开宿主渲染窗口 DevTools 的开发环境。公开插件文档说明了全局入口与对话侧面板，任务行的 DOM 属性属于版本相关的实现细节。[官方入口说明](https://developers.openai.com/plugins/build/extensions)
+## 兼容性与验证进度
 
-1. 准备两个虚构的本地测试任务 A、B，分别记下创建任务时宿主返回的 UUID（例如 `create_thread` 的返回值）。将它们改成相同标题，一条放普通组，一条放项目组。展开两组。
-2. 在目标窗口的 DevTools → Sources → Snippets 新建片段，运行本仓库的 `probe/sidebar.js`。在 Console 执行 `codexSidebarTagProbe.report()`。若 `rows` 为 0，先确认展开了任务、选中应用主窗口的渲染上下文。若开发工具不可用，记录为未测。
-3. 在 Elements 选中 A 的任务行或其标题，在 Console 运行 `codexSidebarTagProbe.mark($0, '替换为独立记录的 A UUID', '量化')`。对 B 重复，传 B 的 UUID 和“资料”。也试一次选 A 却传 B 的 UUID，应抛出错误。验证过程中至少选择一条当前未打开的任务。
-4. 改名、重排、折叠后展开项目、滚动和切换工作区。返回后分别检查标题旁的标签。报告中的 `marked` 统计当前已装饰的 DOM 行数，虚拟滚动可使其变化。
-5. 执行 `codexSidebarTagProbe.stop()`，观察徽标消失。重新加载窗口也会清除本次测试。探针只在内存里处理标签，不开调试端口、不读对话正文。
+- 目标为 macOS 的 `/Applications/ChatGPT.app`，bundle ID 为 `com.openai.codex`。2026-11-05 已在版本 26.1029.61003 上运行 `zsh Sidebar-Tags.command --check`，确认宿主和 SQLite 运行环境。
+- 已检查该版本的渲染代码，原行提供 `data-app-action-sidebar-thread-{row,kind,id,host-id}`，标题使用 `[data-thread-title]`。版本升级可能改变这些属性。
+- 用 Node 22.13+、`npm install`、`npm test` 运行回归测试。SQLite 使用真实数据库；桌面通信和侧栏 DOM 使用测试替身。覆盖编辑、取消关联、按标签筛选、重新加载、行身份变化、克隆与复用。
+- **真实窗口仍待验收。** 当前开发环境限制操作 ChatGPT 主窗口。若启动器未能建立调试连接，会打印错误；若只有“等待可识别的本地任务”，表示尚未确认在窗口中挂载按钮。观察到“已在当前窗口的任务行加入「+ 标签」”后，请实际验证普通组和项目组的可见位置、键盘编辑、切换窗口和重启。
+- `probe/` 是早期身份映射实验。桌面入口只需要 `Sidebar-Tags.command` 和 `desktop/`。
 
-## 验证记录 · 2026-11-05
+## 分发
 
-| 检查对象 | 本次结果 |
-| --- | --- |
-| 本机安装包 | ChatGPT 26.1029.61003、Codex CLI 0.162.1。只读检查 app.asar，侧栏组件为活动与非活动行使用同一组身份属性。 |
-| 标识来源 | 行带有 `data-app-action-sidebar-thread-row`。探针检查同前缀的 `kind=local`、非空 `host-id` 和 `id=local:<UUID>`。按 host 和 UUID 区分任务，在唯一的 `[data-thread-title]` 旁绘制徽标。 |
-| 忽略范围 | 远程行、缺失标识、其他 ID 格式均跳过。标题节点缺失或存在歧义时不绘制徽标。 |
-| 模拟 DOM | jsdom 覆盖同名、改名、跨组移动、重挂载、同 UUID 不同 host、复用 300 次、重复运行与停用。 |
-| 真实普通组和项目组 | 待现场验收。本次自动化环境限制访问 ChatGPT 宿主窗口。安装包和模拟结果只用于确定待验证的映射。 |
+此版本可作为独立 macOS 工具分发。Codex 和 ChatGPT 共享公开插件目录；官方 UI 扩展文档描述了全局入口、对话侧面板等能力，我们尚未找到用于装饰每一条原生任务行的公共扩展点。此版本尚未提交目录审核。
 
-开发测试使用 Node.js 22，运行 `npm install`、`npm test`。完成真实窗口验证后，再接入多标签编辑器、插件自己的 SQLite 和筛选。详见 [交接手册](HANDOFF.md)。
+- [官方 UI 扩展](https://developers.openai.com/plugins/build/extensions)
+- [公开插件目录提交流程](https://developers.openai.com/plugins/deploy/submission)
+- [项目交接手册](HANDOFF.md)
