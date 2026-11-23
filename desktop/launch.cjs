@@ -4,12 +4,60 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
+const { Script } = require('node:vm');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { openTags } = require('./storage.cjs');
+// node:sqlite is flag-gated before 22.13, so refuse the host's bundled Node
+// with the documented message instead of a builtin-module stack trace.
+const supportedNode = (version = process.versions.node) => {
+  const [major, minor] = version.split('.').map(Number);
+  return major > 22 || (major === 22 && minor >= 13);
+};
+if (require.main === module && !supportedNode()) {
+  console.error('需要 Node.js 22.13 或以上版本，当前为 ' + process.versions.node + '。');
+  process.exit(1);
+}
+const { openTags, tagsFile } = require('./storage.cjs');
 
 const app = '/Applications/ChatGPT.app/Contents';
 const binary = path.join(app, 'MacOS/ChatGPT');
-const source = fs.readFileSync(path.join(__dirname, 'renderer.js'), 'utf8');
+let installExpression;
+let projectBridgeExpression;
+function loadRenderer() {
+  if (!installExpression) {
+    const read = name => fs.readFileSync(path.join(__dirname, name), 'utf8');
+    const modules = ['sidebar-rows.js', 'resolve-entry.js', 'identity-host.js', 'filter-bar.js', 'identity-ui.js'].map(read).join('\n;\n');
+    installExpression = `(() => {\n${modules}\n;\n(${read('renderer.js')})()\n})()`;
+  }
+  return installExpression;
+}
+function loadProjectBridge() {
+  if (!projectBridgeExpression) {
+    const source = fs.readFileSync(path.join(__dirname,'project-row-keys.js'),'utf8');
+    // Only the page's own JS world can resolve the identity of an anchorless
+    // project list item. Keep all editors, storage and IPC in the isolated world.
+    projectBridgeExpression = `(() => {
+      document.dispatchEvent(new Event('cst-stop-project-rows'));
+      const scan = (${source});
+      const refresh = () => scan();
+      const verify = event => {
+        if (event.target instanceof Element && event.target.matches('[role=listitem], .sidebar-item, [data-sidebar-cycle-item]')) scan(event.target);
+      };
+      const stop = () => {
+        document.removeEventListener('cst-verify-project-row', verify, true);
+        document.removeEventListener('cst-refresh-project-rows', refresh);
+        document.querySelectorAll('[data-cst-project-chat-id],[data-cst-chat-id-conflict]').forEach(row => {
+          row.removeAttribute('data-cst-project-chat-id');
+          row.removeAttribute('data-cst-chat-id-conflict');
+        });
+      };
+      document.addEventListener('cst-verify-project-row', verify, true);
+      document.addEventListener('cst-refresh-project-rows', refresh);
+      document.addEventListener('cst-stop-project-rows', stop, {once:true});
+      refresh();
+    })()`;
+  }
+  return projectBridgeExpression;
+}
 const isHost = raw => {
   try { const u = new URL(raw); return u.protocol === 'app:' && u.host === '-' && !u.username && !u.password; }
   catch { return false; }
@@ -45,35 +93,88 @@ class Client {
     } finally { clearTimeout(timer); this.pending.delete(id); }
   }
 }
+// A destroyed isolated world is reported by name, not by a code, so the one
+// retryable CDP failure has to be recognised from the message.
+const lostWorld = message => /context with specified id|Cannot find context|[Ee]xecution context was destroyed|target (?:navigated|closed|crashed)|Inspected target navigated/i.test(message);
 async function syncWindow(client, state, db, shared) {
   const send = (method,params) => client.send(method,params,state.session);
   const { frameTree } = await send('Page.getFrameTree');
   const frame = frameTree.frame;
   if (!isHost(frame.url)) return;
-  const { executionContextId } = await send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'codex-sidebar-tags'});
-  const evaluate = async expression => {
-    const res = await send('Runtime.evaluate',{contextId:executionContextId,returnByValue:true,
-      expression:`location.protocol === 'app:' && location.host === '-' && window === top ? (${expression}) : null`});
-    if (res.exceptionDetails) throw Error('任务行增强脚本执行失败');
-    return res.result.value;
+  // Page.createIsolatedWorld allocates a new world on every call; worldName is
+  // only a label. Reuse the one we made, or the renderer would be injected
+  // again on every tick and each copy would strip the previous copy's buttons.
+  const world = async () => {
+    if (state.world == null) {
+      const { executionContextId } = await send('Page.createIsolatedWorld',{frameId:frame.id,worldName:'codex-sidebar-tags'});
+      state.world = executionContextId;
+    }
+    return state.world;
+  };
+  const guard = expression => `location.protocol === 'app:' && location.host === '-' && window === top ? (${expression}) : null`;
+  const evaluate = async (expression, pageWorld = false) => {
+    const run = async () => {
+      const contextId = pageWorld ? undefined : await world();
+      const res = await send('Runtime.evaluate',{...(pageWorld ? {} : {contextId}),returnByValue:true,
+        expression:guard(expression)});
+      if (res.exceptionDetails) {
+        const detail = res.exceptionDetails.exception?.description || res.exceptionDetails.text;
+        throw Error('任务行增强脚本执行失败：' + String(detail || '未知错误').split('\n')[0]);
+      }
+      return res.result.value;
+    };
+    try { return await run(); }
+    catch (error) {
+      // A navigation or reload discards the world. Make a fresh one and retry
+      // once; the renderer reinstalls itself because __cst is gone with it.
+      if (pageWorld || state.world == null || !lostWorld(error.message)) throw error;
+      state.world = null;
+      return run();
+    }
   };
   const active = await evaluate('typeof globalThis.__cst !== "undefined"');
   if (!active) {
-    await evaluate('(' + source + ')()');
+    await evaluate(loadProjectBridge(), true);
+    await evaluate(loadRenderer());
     state.revision = -1;
+    state.appliedToken = null;
   }
   const message = await evaluate('globalThis.__cst.poll()');
-  if (message) {
-    try { db.apply(message.change); shared.revision++; }
-    catch { await evaluate('globalThis.__cst.fail('+JSON.stringify(message.token)+')'); return; }
+  if (message && message.token !== state.appliedToken) {
+    try {
+      db.apply(message.change);
+      state.appliedToken = message.token;
+      shared.revision++;
+    }
+    catch (error) {
+      console.error('保存侧栏设置失败：' + error.message);
+      await evaluate('globalThis.__cst.fail('+JSON.stringify(message.token)+','+JSON.stringify(error.message)+')');
+      return;
+    }
   }
-  if (message || state.revision !== shared.revision) {
-    await evaluate('globalThis.__cst.update('+JSON.stringify(db.rows())+','+JSON.stringify(message?.token ?? null)+')');
-    state.revision = shared.revision;
+  // data_version observes commits from the skill on a separate connection.
+  const dataVersion = db.dataVersion();
+  const revision = shared.revision;
+  if (message || state.revision !== revision || state.dataVersion !== dataVersion) {
+    const rows = JSON.stringify(db.rows());
+    const identities = JSON.stringify(db.identities());
+    const progress = JSON.stringify(db.progressSnapshot());
+    const token = JSON.stringify(message?.token ?? null);
+    await evaluate(`globalThis.__cst.update(${rows},${token},${identities},${progress})`);
+    state.revision = revision;
+    state.dataVersion = dataVersion;
   }
   if (!state.reported && await evaluate('globalThis.__cst.count()')) {
     state.reported = true;
     console.log('已在当前窗口的任务标题左侧加入标签入口。');
+  }
+  if (shared.diagnose) {
+    const counts = await evaluate('globalThis.__cst.coverage()');
+    const signature = JSON.stringify(counts);
+    if (state.coverage !== signature) {
+      state.coverage = signature;
+      console.log(`当前侧栏会话：${counts.mounted}/${counts.total} 行有标签入口，${counts.identified} 行已确认身份，${counts.gaps} 行缺少挂载位置。`);
+    }
   }
 }
 function debugEndpoint(child) {
@@ -92,57 +193,106 @@ function debugEndpoint(child) {
     reader.on('line',line); child.once('exit',fail); child.once('error',fail);
   });
 }
+function installSkill(keepInstalled = false) {
+  const name = 'organize-sidebar-chats';
+  const source = fs.realpathSync(path.join(__dirname, '..', 'skills', name));
+  const skills = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'skills');
+  const destination = path.join(skills, name);
+  fs.mkdirSync(skills, {recursive:true});
+  try {
+    fs.symlinkSync(source, destination, 'dir');
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    if (!fs.existsSync(destination) || fs.realpathSync(destination) !== source) {
+      const descriptor = path.join(destination, 'SKILL.md');
+      if (keepInstalled && fs.existsSync(descriptor) &&
+          fs.readFileSync(descriptor).equals(fs.readFileSync(path.join(source, 'SKILL.md')))) return destination;
+      throw Error('Skill 安装位置已被占用，请检查 ' + destination);
+    }
+  }
+  return destination;
+}
 async function main() {
+  if (process.argv.includes('--install-skill')) {
+    console.log('已安装对话整理 Skill：' + installSkill());
+    return;
+  }
   const version = checkHost();
   console.log('ChatGPT '+version+' · macOS 侧栏标签');
-  if (process.argv.includes('--check')) { console.log('宿主路径、应用标识及 SQLite 模块检查通过。'); return; }
+  if (process.argv.includes('--check')) {
+    new Script(loadProjectBridge(), {filename:'project-row-keys.js'});
+    new Script(loadRenderer(), {filename:'sidebar-tags-renderer.js'});
+    const check = openTags(':memory:');
+    try { check.rows(); check.identities(); } finally { check.close(); }
+    console.log('预检通过：宿主路径、应用标识、渲染脚本语法、SQLite 表结构。');
+    return;
+  }
+  // Finder-launched hosts can have a different process name from their bundle executable.
+  const registered = execFileSync('/usr/bin/lsappinfo', ['find', 'bundleid=com.openai.codex'], {encoding:'utf8'});
+  if (registered.trim()) throw Error('请先在 ChatGPT 中按 ⌘Q 完全退出，再运行启动器。');
   try {
     execFileSync('/usr/bin/pgrep',['-x','ChatGPT'],{stdio:'ignore'});
     throw Error('请先在 ChatGPT 中按 ⌘Q 完全退出，再运行启动器。');
   } catch (err) { if (err.status !== 1) throw err; }
   process.umask(0o077);
-  const dataDir = path.join(os.homedir(),'Library','Application Support','codex-sidebar-tags');
-  fs.mkdirSync(dataDir,{recursive:true,mode:0o700});
-  const db = openTags(path.join(dataDir,'tags.sqlite'));
+  try { installSkill(true); } catch (error) { console.error('未能安装对话整理 Skill：' + error.message); }
+  const file = tagsFile();
+  fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+  const db = openTags(file);
   const child = spawn(binary,['--remote-debugging-address=127.0.0.1','--remote-debugging-port=0'],{stdio:['ignore','ignore','pipe']});
-  let ws, stopped = false;
+  let ws, stopped = false, supervising = false;
   const stop = () => { stopped = true; child.kill('SIGTERM'); };
   process.once('SIGINT',stop); process.once('SIGTERM',stop);
   try {
     ws = new WebSocket(await debugEndpoint(child));
     await Promise.race([once(ws,'open'),sleep(6000,null,{ref:false}).then(() => { throw Error('连接桌面调试端口超时'); })]);
-    const client = new Client(ws), states = new Map(), shared = { revision: 0 };
-    console.log('已连接桌面应用，等待可识别的本地任务。退出应用会同时关闭本次调试端口。');
+    const client = new Client(ws), states = new Map(), shared = { revision: 0, diagnose:process.argv.includes('--diagnose') };
+    console.log('已连接桌面应用，等待可识别的任务或对话。退出应用会同时关闭本次调试端口。');
+    supervising = true;
+    let quiet = null;
     while (!stopped && ws.readyState === WebSocket.OPEN) {
-      const {targetInfos} = await client.send('Target.getTargets');
-      const targets = targetInfos.filter(t => t.type === 'page' && isHost(t.url));
-      for (const id of states.keys()) if (!targets.some(t => t.targetId === id)) {
-        const old = states.get(id);
-        await client.send('Target.detachFromTarget',{sessionId:old.session}).catch(() => {});
-        states.delete(id);
-      }
-      for (const target of targets) {
-        let state = states.get(target.targetId);
-        try {
-          if (!state) {
-            const {sessionId} = await client.send('Target.attachToTarget',{targetId:target.targetId,flatten:true});
-            state = {session:sessionId, revision:-1}; states.set(target.targetId,state);
+      // One slow poll must never end the loop: the app the user is working in
+      // only closes when they quit it or interrupt the launcher themselves.
+      try {
+        const {targetInfos} = await client.send('Target.getTargets');
+        const targets = targetInfos.filter(t => t.type === 'page' && isHost(t.url));
+        for (const id of states.keys()) if (!targets.some(t => t.targetId === id)) {
+          const old = states.get(id);
+          await client.send('Target.detachFromTarget',{sessionId:old.session}).catch(() => {});
+          states.delete(id);
+        }
+        for (const target of targets) {
+          let state = states.get(target.targetId);
+          try {
+            if (!state) {
+              const {sessionId} = await client.send('Target.attachToTarget',{targetId:target.targetId,flatten:true});
+              state = {session:sessionId, revision:-1, world:null}; states.set(target.targetId,state);
+            }
+            await syncWindow(client,state,db,shared);
+            state.warned = null;
+          } catch (e) {
+            if (state?.warned !== e.message) console.error('等待窗口重新就绪：'+e.message);
+            if (state) state.warned = e.message;
+            if (/session/i.test(e.message)) states.delete(target.targetId);
           }
-          await syncWindow(client,state,db,shared);
-          state.warned = false;
-        } catch (e) {
-          if (!state?.warned) console.error('等待窗口重新就绪：'+e.message);
-          if (state) state.warned = true;
-          if (/session/i.test(e.message)) states.delete(target.targetId);
+        }
+        quiet = null;
+      } catch (e) {
+        if (quiet !== e.message) {
+          quiet = e.message;
+          console.error('暂时无法读取桌面窗口列表，继续重试：'+e.message);
         }
       }
       await sleep(650);
     }
+    if (!stopped) console.error('调试连接已断开。ChatGPT 仍在运行，本次侧栏增强已停止；按 ⌘Q 退出应用即可关闭调试端口。');
   } finally {
     ws?.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    // Leave a running app alone unless the user interrupted us or the
+    // enhancement never started: quitting it would discard unsaved drafts.
+    if ((stopped || !supervising) && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
     db.close();
   }
 }
 if (require.main === module) main().catch(e => { console.error(e.message); process.exitCode=1; });
-module.exports = { isHost, syncWindow, debugEndpoint };
+module.exports = { isHost, syncWindow, debugEndpoint, supportedNode };

@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync, mkdtempSync, rmSync } = require('node:fs');
+const { mkdtempSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { JSDOM } = require('jsdom');
@@ -43,11 +43,15 @@ test('row editor saves only to its original identity and supported rows; cleanup
     return r;
   }
   const a = row(id), b = row(other), unsupported = row(id, 'remote');
-  const install = w.eval(readFileSync(join(__dirname,'../desktop/renderer.js'),'utf8'));
+  const install = require('./install-renderer.cjs')(w);
   install();
   const flush = () => new Promise(ok => setTimeout(ok, 0));
   const button = r => r.querySelector('[data-cst-edit]');
-  assert.ok(button(a)); assert.equal(button(unsupported), null);
+  assert.ok(button(a));
+  button(unsupported).click();
+  assert.match(doc.querySelector('dialog [role=status]').textContent, /标识/);
+  assert.equal(doc.querySelector('dialog input'), null);
+  doc.querySelector('dialog footer button').click();
   let activated = false; a.onclick = () => { activated = true; };
   button(a).click();
   doc.querySelector('[data-cst-editor] input[type=text]').value = '量化';
@@ -82,7 +86,8 @@ test('desktop attach transfers a real editor save through SQLite, restores after
     if (method === 'Page.getFrameTree') return { frameTree:{frame:{url:w.location.href,id:'main'}} };
     if (method === 'Page.createIsolatedWorld') return {executionContextId:5};
     if (method === 'Runtime.evaluate') {
-      assert.equal(params.contextId,5);
+      if (!params.expression.includes("const verify = event")) assert.equal(params.contextId,5);
+      else assert.equal(params.contextId,undefined);
       return {result:{value:w.eval(params.expression)}};
     }
     throw Error(method);
@@ -96,22 +101,32 @@ test('desktop attach transfers a real editor save through SQLite, restores after
   await tick();
   assert.equal(db.rows()[0].tag,'回测');
   w.__cst.stop(); await tick();
-  const select = doc.querySelector('select'); select.value='回测'; select.dispatchEvent(new w.Event('change'));
+  const pick = label => {
+    doc.querySelector('[data-cstf-facet=tag] .cstf-chip').click();
+    const item = [...doc.querySelectorAll('[data-cst-filter-menu] .cstf-item')].find(node => node.textContent === label);
+    assert.ok(item, '菜单缺少选项：' + label);
+    item.click();
+  };
+  pick('回测');
   assert.equal(doc.querySelectorAll('[data-cst-hidden]').length,1);
-  select.value=''; select.dispatchEvent(new w.Event('change'));
+  assert.equal(doc.querySelector('[data-cst-filter-bar] .cstf-summary').textContent,'显示 1 / 2');
+  doc.querySelector('[data-cstf-facet=tag] .cstf-clear').click();
   assert.equal(doc.querySelectorAll('[data-cst-hidden]').length,0);
+  assert.equal(doc.querySelector('[data-cst-filter-bar] .cstf-summary').textContent,'');
   assert.equal(isHost('https://chatgpt.com'),false);
   assert.equal(isHost('app://fs/@fs/foo'),false);
   assert.equal(isHost('app://-:1/index.html'),false);
-  assert.ok(calls.includes('Page.createIsolatedWorld'));
+  // One isolated world for the whole session: a second one would re-inject the
+  // renderer on every tick and the copies would strip each other's buttons.
+  assert.equal(calls.filter(method => method === 'Page.createIsolatedWorld').length,1);
 });
 
-test('fixed leading slot, reusable colored tags, editing and cancel', t => {
+test('content-sized leading slot, reusable colored tags, editing and cancel', t => {
   const dom = new JSDOM('<aside><div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-host-id="localhost" data-app-action-sidebar-thread-kind="local"><span data-thread-title>标题</span></div></aside>', {runScripts:'outside-only'});
   const w = dom.window, doc = w.document;
   const row = doc.querySelector('aside > div');
   row.setAttribute('data-app-action-sidebar-thread-id','local:' + id);
-  const install = w.eval(readFileSync(join(__dirname,'../desktop/renderer.js'),'utf8'));
+  const install = require('./install-renderer.cjs')(w);
   const db = openTags(':memory:');
   t.after(() => { w.__cst?.stop(); w.close(); db.close(); });
   install();
@@ -119,7 +134,7 @@ test('fixed leading slot, reusable colored tags, editing and cancel', t => {
   assert.equal(title.previousElementSibling,button);
   assert.equal(button.textContent,'+');
   const width = w.getComputedStyle(button).width;
-  assert.match(width,/^\d+px$/);
+  assert.equal(width,'16px');
   db.apply({...change(['量化','论文']), id:other});
   w.__cst.update(db.rows());
   button.click();
@@ -133,7 +148,7 @@ test('fixed leading slot, reusable colored tags, editing and cancel', t => {
   assert.deepEqual([...edit.change.add].sort(), ['论文','量化']);
   db.apply(edit.change); w.__cst.update(db.rows(), edit.token);
   assert.equal(title.previousElementSibling,button);
-  assert.equal(w.getComputedStyle(button).width,width);
+  assert.equal(w.getComputedStyle(button).width,'auto');
   assert.ok(button.textContent.includes('+1'));
   button.click();
   assert.ok([...doc.querySelectorAll('dialog [type=checkbox]')].every(box => box.checked));
@@ -143,4 +158,65 @@ test('fixed leading slot, reusable colored tags, editing and cancel', t => {
   w.__cst.stop(); install(); w.__cst.update(db.rows());
   row.querySelector('button').click();
   assert.equal([...doc.querySelectorAll('dialog label')].find(n => n.textContent.includes('量化')).style.getPropertyValue('--cst-hue'),color);
+});
+
+test('mixed sidebar restores project conversation tags after reload and late navigation-link hydration', async t => {
+  const dom = new JSDOM('<aside data-app-action-sidebar-scroll></aside><main></main>', {runScripts:'outside-only', url:'app://-/index.html'});
+  const w = dom.window, doc = w.document, db = openTags(':memory:');
+  const install = require('./install-renderer.cjs')(w);
+  t.after(() => { w.__cst?.stop(); w.close(); db.close(); });
+  const flush = () => new Promise(ok => setTimeout(ok,0));
+  const row = doc.createElement('div');
+  row.className = 'sidebar-item'; row.setAttribute('aria-current','page');
+  row.innerHTML = '<div data-thread-title-trigger><a data-interactive-row-link><span data-thread-title>同名</span></a></div>';
+  doc.querySelector('aside').append(row);
+  const link = row.querySelector('a');
+  install();
+  assert.equal(row.querySelector('button').textContent,'+');
+  link.setAttribute('href','/g/g-p-demo/c/'+id);
+  doc.querySelector('main').append(row.cloneNode(true));
+  await flush();
+  assert.equal(doc.querySelector('main button'),null);
+  const button = row.querySelector('button');
+  assert.ok(button);
+  assert.equal(button.nextElementSibling,link);
+  button.click();
+  doc.querySelector('dialog input[type=text]').value = '研发';
+  doc.querySelector('dialog form').requestSubmit();
+  const message = w.__cst.poll();
+  db.apply(message.change);
+  w.__cst.stop(); install(); w.__cst.update(db.rows());
+  assert.equal(row.querySelector('button').textContent,'研发');
+  row.querySelector('button').click();
+  link.setAttribute('href','/c/'+other);
+  await flush();
+  assert.equal(doc.querySelector('dialog'),null);
+  assert.equal(row.querySelector('button').textContent,'+');
+  link.setAttribute('href','https://example.org/c/'+id);
+  await flush();
+  row.querySelector('button').click();
+  assert.match(doc.querySelector('dialog [role=status]').textContent, /标识/);
+  assert.equal(w.__cst.poll(),null);
+});
+
+test('chat list keys and remote task IDs remain distinct from local UUIDs', t => {
+  const dom = new JSDOM('<aside data-app-action-sidebar-scroll></aside>',{runScripts:'outside-only'});
+  const w=dom.window, doc=w.document, db=openTags(':memory:');
+  t.after(() => { w.__cst?.stop(); w.close(); db.close(); });
+  doc.querySelector('aside').innerHTML = `
+    <div data-sidebar-chatgpt-conversation-key="chatgpt:conversation:${id}"><div class="sidebar-item"><span data-thread-title>同名</span></div></div>
+    <div data-app-action-sidebar-thread-row data-app-action-sidebar-thread-kind="remote" data-app-action-sidebar-thread-id="remote:task_abc123" data-app-action-sidebar-thread-host-id=""><span data-thread-title>同名</span></div>`;
+  require('./install-renderer.cjs')(w)();
+  db.apply(change(['本机专属']));
+  w.__cst.update(db.rows());
+  const buttons = [...doc.querySelectorAll('[data-cst-edit]')];
+  assert.equal(buttons.length,2);
+  for (const [i,button] of buttons.entries()) {
+    assert.equal(button.textContent,'+');
+    button.click();
+    doc.querySelector('dialog input[type=text]').value = '测试'+i;
+    doc.querySelector('dialog form').requestSubmit();
+    const message=w.__cst.poll(); db.apply(message.change); w.__cst.update(db.rows(),message.token);
+  }
+  assert.equal(db.rows().filter(r=>r.host).length,3);
 });

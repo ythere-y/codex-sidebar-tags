@@ -1,0 +1,4 @@
+interface:
+  display_name: "整理侧栏对话"
+  short_description: "按最新进展与主题整理侧栏对话，添加可筛选的进度、标签和颜色"
+  default_prompt: "用 $organize-sidebar-chats 整理当前项目最近的对话，按主题加标签、配色，并标注最新进度。"
