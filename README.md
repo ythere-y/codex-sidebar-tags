@@ -4,8 +4,8 @@
 
 ## 在 Mac 上试用
 
-1. **安装**　[下载 Mac 版（Apple 芯片）](https://github.com/ythere-y/codex-sidebar-tags/releases/latest/download/Sidebar-Tags-macOS-arm64.zip)，解压，把 `Sidebar Tags.app` 拖进「应用程序」。需要 macOS 14 或以上，以及安装在 `/Applications/ChatGPT.app` 的 Codex 桌面端。
-2. **打开**　双击 `Sidebar Tags`。如果 Codex 正在运行，先保存工作，再点「退出并重启 Codex」。以后也从 `Sidebar Tags` 启动。
+1. **安装**　[下载 Mac 版（Apple 芯片）](https://github.com/ythere-y/codex-sidebar-tags/releases/latest/download/Sidebar-Tags-macOS-arm64.dmg)。双击 `.dmg`，把窗口左侧的 `Sidebar Tags` 拖到右侧的「应用程序」。需要 macOS 14 或以上，以及安装在 `/Applications/ChatGPT.app` 的 Codex 桌面端。
+2. **打开**　从「应用程序」打开 `Sidebar Tags`。如果 Codex 正在运行，先保存工作，再点「退出并重启 Codex」。以后也从 `Sidebar Tags` 启动。
 3. **标记和筛选**　点对话标题左侧的「+」，添加标签或选择「对话进度」，点「保存」。在侧栏顶部点「标签」或「进度」即可筛选。点项目名左侧的外观按钮，可以给整个项目换色。
 
 **批量整理**　在 Codex 对话里输入下面这句话。
