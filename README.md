@@ -15,3 +15,29 @@ $organize-sidebar-chats 给本项目今天更新的对话加标签，并标出�
 ```
 
 下载包尚未经过 Apple 公证。若首次打开时提示无法验证开发者，请参阅 [Apple 的打开说明](https://support.apple.com/zh-cn/102445)。
+
+## 本地数据与卸载
+
+- **运行边界**　启动器仅在当前会话绑定本机回环地址（`127.0.0.1` 随机端口）加载侧栏适配层，不修改宿主应用签名与安装包，不发起任何外部网络请求。直接从「应用程序」打开 `ChatGPT.app` 即可回到未增强的官方界面。
+- **存储路径**　标签、配色与进度保存在 `~/Library/Application Support/codex-sidebar-tags/tags.sqlite`（权限限制为当前用户读写）；对话整理 Skill 软链接位于 `${CODEX_HOME:-~/.codex}/skills/organize-sidebar-chats`。
+- **完整清理**　退出应用后，删除 `Sidebar Tags.app` 以及上述两个路径即可彻底卸载。
+
+## 从源码构建与测试
+
+需要 Node.js 22.13 或以上版本；构建原生应用与安装包需 macOS 14+ 及 Xcode Command Line Tools。
+
+```zsh
+# 安装开发依赖并运行自动化测试
+npm ci
+npm test
+
+# 构建 dist/Sidebar Tags.app
+zsh macos/build.zsh
+
+# 打包 dist/Sidebar-Tags-macOS-<arch>.dmg（需安装 uv）
+zsh macos/package-dmg.zsh
+```
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
