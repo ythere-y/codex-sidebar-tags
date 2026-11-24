@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.13.1'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Build macOS app and run native launcher checks
+        if: runner.os == 'macOS'
+        run: |
+          zsh macos/build.zsh
+          xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macos14.0" macos/SidebarTags.swift test/macos/ProgressCheck.swift -o "$RUNNER_TEMP/progress-check"
+          "$RUNNER_TEMP/progress-check"

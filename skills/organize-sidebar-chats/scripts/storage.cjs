@@ -7,7 +7,7 @@ const progressColors = require('./progress.json');
 const tagsFile = () => path.join(os.homedir(), 'Library', 'Application Support', 'codex-sidebar-tags', 'tags.sqlite');
 
 function validTask(host, id) {
-  if (typeof host !== 'string' || !host.trim() || host.length > 512 || typeof id !== 'string') return false;
+  if (typeof host !== 'string' || !host.trim() || host.trim() !== host || host.length > 512 || /\p{Cc}/u.test(host) || typeof id !== 'string') return false;
   const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
   if (host === '@chatgpt' && id.startsWith('chatgpt:')) return uuid.test(id.slice(8));
   if (host === '@codex-cloud' && id.startsWith('remote:')) return /^remote:[A-Za-z0-9_-]{1,160}$/.test(id);
@@ -25,11 +25,39 @@ function validText(value, limit) {
 }
 
 function validTag(name) {
-  return typeof name === 'string' && name.length > 0 && name.length <= 48 && name.trim() === name;
+  return typeof name === 'string' && name.length > 0 && name.length <= 48 && name.trim() === name && !/\p{Cc}/u.test(name);
+}
+
+function checkDatabasePath(file) {
+  if (file === ':memory:' || file === '') return false;
+  const dir = path.dirname(file);
+  if (fs.lstatSync(dir, {throwIfNoEntry:false})?.isSymbolicLink() ||
+      fs.lstatSync(file, {throwIfNoEntry:false})?.isSymbolicLink()) {
+    throw Error('数据库路径不能为符号链接');
+  }
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    if (fs.lstatSync(file + suffix, {throwIfNoEntry:false})?.isSymbolicLink()) {
+      throw Error('数据库附属文件不能为符号链接');
+    }
+  }
+  return true;
+}
+
+function tightenPermissions(file) {
+  const dir = path.dirname(file);
+  if (path.basename(dir) === 'codex-sidebar-tags') {
+    try { fs.chmodSync(dir, 0o700); } catch {}
+  }
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    if (fs.lstatSync(file + suffix, {throwIfNoEntry:false})?.isFile()) {
+      try { fs.chmodSync(file + suffix, 0o600); } catch {}
+    }
+  }
 }
 
 // Preview also works before the first launch and on a membership-only database.
 function inspectClassifications(file, targets) {
+  checkDatabasePath(file);
   if (!fs.statSync(file, {throwIfNoEntry:false})) return {catalog:[], sessions:(targets ?? []).map(target => ({...target, tags:[], color:null}))};
   const db = new DatabaseSync(file, {readOnly:true});
   try {
@@ -58,30 +86,37 @@ function inspectClassifications(file, targets) {
 }
 
 function openTags(file) {
+  const onDisk = checkDatabasePath(file);
   const db = new DatabaseSync(file);
-  db.exec(`
-    PRAGMA busy_timeout=3000;
-    PRAGMA journal_mode=WAL;
-    PRAGMA foreign_keys=ON;
-    CREATE TABLE IF NOT EXISTS tags (name TEXT PRIMARY KEY NOT NULL);
-    CREATE TABLE IF NOT EXISTS tag_colors (
-      tag TEXT PRIMARY KEY NOT NULL REFERENCES tags(name), color TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS task_tags (
-      host TEXT NOT NULL, task TEXT NOT NULL, tag TEXT NOT NULL REFERENCES tags(name),
-      PRIMARY KEY(host, task, tag)
-    );
-    CREATE TABLE IF NOT EXISTS project_identities (
-      key TEXT PRIMARY KEY NOT NULL, color TEXT, icon TEXT,
-      CHECK(color IS NOT NULL OR icon IS NOT NULL)
-    );
-    CREATE TABLE IF NOT EXISTS session_colors (
-      host TEXT NOT NULL, id TEXT NOT NULL, color TEXT NOT NULL, PRIMARY KEY(host, id)
-    );
-    CREATE TABLE IF NOT EXISTS session_progress (
-      host TEXT NOT NULL, id TEXT NOT NULL, progress TEXT NOT NULL, PRIMARY KEY(host, id)
-    );
-  `);
+  try {
+    db.exec(`
+      PRAGMA busy_timeout=3000;
+      PRAGMA journal_mode=WAL;
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS tags (name TEXT PRIMARY KEY NOT NULL);
+      CREATE TABLE IF NOT EXISTS tag_colors (
+        tag TEXT PRIMARY KEY NOT NULL REFERENCES tags(name), color TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS task_tags (
+        host TEXT NOT NULL, task TEXT NOT NULL, tag TEXT NOT NULL REFERENCES tags(name),
+        PRIMARY KEY(host, task, tag)
+      );
+      CREATE TABLE IF NOT EXISTS project_identities (
+        key TEXT PRIMARY KEY NOT NULL, color TEXT, icon TEXT,
+        CHECK(color IS NOT NULL OR icon IS NOT NULL)
+      );
+      CREATE TABLE IF NOT EXISTS session_colors (
+        host TEXT NOT NULL, id TEXT NOT NULL, color TEXT NOT NULL, PRIMARY KEY(host, id)
+      );
+      CREATE TABLE IF NOT EXISTS session_progress (
+        host TEXT NOT NULL, id TEXT NOT NULL, progress TEXT NOT NULL, PRIMARY KEY(host, id)
+      );
+    `);
+    if (onDisk) tightenPermissions(file);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
   const create = db.prepare('INSERT OR IGNORE INTO tags VALUES (?)');
   const link = db.prepare('INSERT OR IGNORE INTO task_tags VALUES (?, ?, ?)');
   const unlink = db.prepare('DELETE FROM task_tags WHERE host=? AND task=? AND tag=?');

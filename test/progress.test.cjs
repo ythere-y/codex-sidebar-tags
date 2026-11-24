@@ -11,6 +11,7 @@ const {readLibrary} = require('../desktop/library.cjs');
 const colors = require('../skills/organize-sidebar-chats/scripts/progress.json');
 const id = '00000000-0000-4000-8000-000000000001';
 const local = {host:'local', id};
+const macTest = process.platform === 'darwin' ? test : test.skip;
 
 function temp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'sidebar-progress-'));
@@ -46,7 +47,7 @@ test('legacy records stay unmarked and newer changes preserve independent tags a
   assert.deepEqual(inspectClassifications(file,[local]).sessions,[{...local,tags:['开发'],color:'#123456'}]);
 });
 
-test('installed skill entry point writes every progress state and the library returns the same values', t => {
+macTest('installed skill entry point writes every progress state and the library returns the same values', t => {
   const home = temp(t), scripts = path.join(__dirname,'../skills/organize-sidebar-chats/scripts');
   const env = {...process.env,HOME:home,CODEX_HOME:path.join(home,'.codex'),NODE_NO_WARNINGS:'1'};
   const invoke = (args,input) => {

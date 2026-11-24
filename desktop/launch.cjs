@@ -140,8 +140,9 @@ async function syncWindow(client, state, db, shared) {
     state.appliedToken = null;
   }
   const message = await evaluate('globalThis.__cst.poll()');
-  if (message && message.token !== state.appliedToken) {
+  if (message && typeof message === 'object' && Number.isSafeInteger(message.token) && message.token !== state.appliedToken) {
     try {
+      if (!message.change || typeof message.change !== 'object') throw Error('无效的侧栏更改消息');
       db.apply(message.change);
       state.appliedToken = message.token;
       shared.revision++;
