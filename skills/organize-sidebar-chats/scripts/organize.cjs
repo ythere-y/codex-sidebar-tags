@@ -22,7 +22,9 @@ function main() {
   if (process.platform !== 'darwin') throw Error('请在运行侧栏插件的 Mac 本机整理对话');
   const command = process.argv[2];
   if (!['inspect', 'apply'].includes(command)) throw Error('用法：organize.cjs inspect|apply，标准输入为 JSON 数组');
-  const batch = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const raw = fs.readFileSync(0, 'utf8');
+  if (Buffer.byteLength(raw, 'utf8') > 4 * 1024 * 1024) throw Error('标准输入超出大小限制');
+  const batch = JSON.parse(raw);
   if (!Array.isArray(batch) || (command === 'apply' && !batch.length)) throw Error('需要会话数组');
   const fields = ['kind', 'id', 'hostId'];
   if (command === 'apply') fields.push('category', 'tags', 'color', 'expectedColor', 'progress', 'expectedProgress');

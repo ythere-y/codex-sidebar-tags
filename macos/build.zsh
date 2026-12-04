@@ -13,7 +13,10 @@ xcrun swiftc -parse-as-library -O -target "$(uname -m)-apple-macos14.0" \
     "$root/macos/App.swift" "$root/macos/SidebarTags.swift" -o "$contents/MacOS/SidebarTags"
 cp "$root/macos/Info.plist" "$contents/Info.plist"
 cp "$root/macos/SidebarTags.icns" "$contents/Resources/"
+cp "$root/LICENSE" "$contents/Resources/"
 cp -R "$root/desktop" "$root/skills" "$contents/Resources/"
+find "$contents/Resources" -name '.DS_Store' -delete
+xattr -cr "$app"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 if [[ -e "$out/$name" || -L "$out/$name" ]]; then

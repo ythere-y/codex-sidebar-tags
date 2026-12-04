@@ -1,3 +1,25 @@
 node_modules/
-.DS_Store
 dist/
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.jsonl
+*.jsonl.*
+*.bundle
+*.dmg
+*.zip
+*.app/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.cer
+*.mobileprovision
+
+# Keep local handoffs and private working material outside published sources.
+/HANDOFF.md
+/local/
+/.local/

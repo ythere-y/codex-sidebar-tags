@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
-const { mkdtempSync, rmSync } = require('node:fs');
+const { mkdtempSync, rmSync, chmodSync, statSync, symlinkSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 
@@ -188,4 +188,29 @@ test('independent project field edits merge across database connections and clea
   assert.equal(right.identities().projects.length, 0);
   right.apply({...target, color:'#123456'});
   assert.deepEqual({...left.identities().projects[0]}, {key:project.key, color:'#123456', icon:null});
+});
+
+test('hardens database file permissions, refuses symlinked paths and rejects control characters in hosts or tags', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'storage-hardening-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const file = join(dir, 'tags.sqlite');
+  writeFileSync(file, '');
+  chmodSync(file, 0o644);
+  const db = openTags(file);
+  t.after(() => db.close());
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+  }
+  for (const bad of [
+    {host:'local\u0000injected', id, add:['正常'], remove:[]},
+    {host:' local ', id, add:['正常'], remove:[]},
+    {host, id, add:['含\u0000控制符'], remove:[]},
+    {host, id, add:['含\u001b转义'], remove:[]},
+    {host, id, add:[], remove:[], tagColors:[{tag:'含\u0001分隔', color:'#123456'}]},
+  ]) {
+    assert.throws(() => db.apply(bad));
+  }
+  const link = join(dir, 'linked.sqlite');
+  symlinkSync(file, link);
+  assert.throws(() => openTags(link), /符号链接/);
 });
