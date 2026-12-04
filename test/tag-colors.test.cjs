@@ -33,7 +33,7 @@ test('changes and resets a shared tag color without editing associations; cancel
   doc.querySelector('dialog form').requestSubmit();
   const pending = api.poll();
   assert.deepEqual(JSON.parse(JSON.stringify(pending.change)), {
-    host:rows[0].host,id:rows[0].id,add:[],remove:[],tagColors:[{tag:'待复核',color:'#a12563'}]
+    host:rows[0].host,id:rows[0].id,add:[],remove:[],expectedTags:['待复核'],tagColors:[{tag:'待复核',color:'#a12563'}]
   });
   api.update(rows.map(r => ({...r, tagColor:'#A12563'})),pending.token);
   assert.deepEqual(chipColors(), ['#a12563','#a12563']);

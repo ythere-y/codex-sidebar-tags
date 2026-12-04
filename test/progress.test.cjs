@@ -12,6 +12,7 @@ const colors = require('../skills/organize-sidebar-chats/scripts/progress.json')
 const id = '00000000-0000-4000-8000-000000000001';
 const local = {host:'local', id};
 const macTest = process.platform === 'darwin' ? test : test.skip;
+const editorOptions = ['未标注','进行中','worktree','阻塞','等验证','等MR','完成'];
 
 function temp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'sidebar-progress-'));
@@ -29,22 +30,44 @@ test('legacy records stay unmarked and newer changes preserve independent tags a
   assert.deepEqual(inspectClassifications(file).sessions,[{...local,tags:['开发'],color:null}]);
   const db = openTags(file), remote = {...local,host:'other-machine'};
   t.after(() => db.close());
-  db.classify([{...local,color:'#123456',progress:'进行中'}, {...remote,progress:'待反馈'}]);
-  db.apply({...local,add:[],remove:[],progress:'待验收',expectedProgress:'进行中'});
+  db.classify([{...local,color:'#123456',progress:'进行中'}, {...remote,progress:'阻塞'}]);
+  db.apply({...local,add:[],remove:[],progress:'等验证',expectedProgress:'进行中'});
   for (const expectedProgress of ['进行中',undefined]) {
-    const [result] = db.classify([{...local,progress:'已完成',expectedProgress}]);
+    const [result] = db.classify([{...local,progress:'完成',expectedProgress}]);
     assert.equal(result.progressConflict,true);
-    assert.equal(result.progress,'待验收');
+    assert.equal(result.progress,'等验证');
   }
-  assert.equal(db.classify([{...local,progress:'待验收'}])[0].progressChanged,false);
-  assert.throws(() => db.apply({...local,add:['多余'],remove:['开发'],progress:'已完成',expectedProgress:'进行中'}));
-  assert.throws(() => db.classify([{...remote,progress:null,expectedProgress:'待反馈'},{...local,progress:['已完成']}]));
+  assert.equal(db.classify([{...local,progress:'等验证'}])[0].progressChanged,false);
+  assert.throws(() => db.apply({...local,add:['多余'],remove:['开发'],progress:'完成',expectedProgress:'进行中'}));
+  assert.throws(() => db.classify([{...remote,progress:null,expectedProgress:'阻塞'},{...local,progress:['完成']}]));
   assert.deepEqual(readLibrary(file, file+'.jsonl').sessions.map(s => [s.host,s.progress,s.tags,s.color]),[
-    ['local','待验收',['开发'],'#123456'], ['other-machine','待反馈',[],null],
+    ['local','等验证',['开发'],'#123456'], ['other-machine','阻塞',[],null],
   ]);
-  db.apply({...local,add:[],remove:[],progress:null,expectedProgress:'待验收'});
-  assert.deepEqual(db.progressSnapshot().sessions.map(s => ({...s})),[{...remote,progress:'待反馈'}]);
+  db.apply({...local,add:[],remove:[],progress:null,expectedProgress:'等验证'});
+  assert.deepEqual(db.progressSnapshot().sessions.map(s => ({...s})),[{...remote,progress:'阻塞'}]);
   assert.deepEqual(inspectClassifications(file,[local]).sessions,[{...local,tags:['开发'],color:'#123456'}]);
+});
+
+test('old progress is readable before migration and stays editable across old and new clients', t => {
+  const file = path.join(temp(t),'tags.sqlite');
+  const legacy = new DatabaseSync(file);
+  t.after(() => legacy.close());
+  legacy.exec('CREATE TABLE session_progress(host TEXT, id TEXT, progress TEXT, PRIMARY KEY(host,id))');
+  const oldNames = ['待下一步','受阻','待反馈','待验收','已有结论','已完成'];
+  const currentNames = ['进行中','阻塞','阻塞','等验证','完成','完成'];
+  const targets = oldNames.map((_,i) => ({...local,id:id.slice(0,-1)+i}));
+  const put = legacy.prepare('INSERT OR REPLACE INTO session_progress VALUES (?,?,?)');
+  oldNames.forEach((name,i) => put.run(local.host,targets[i].id,name));
+  const stored = () => legacy.prepare('SELECT progress FROM session_progress ORDER BY id').all().map(r=>r.progress);
+  assert.deepEqual(readLibrary(file,file+'.jsonl').sessions.map(s=>s.progress),currentNames);
+  assert.deepEqual(stored(),oldNames);
+  const db = openTags(file);
+  t.after(() => db.close());
+  assert.deepEqual(stored(),currentNames);
+  put.run(local.host,targets[0].id,'待验收'); // An older client edits the open database.
+  assert.equal(db.progressSnapshot().sessions[0].progress,'等验证');
+  assert.equal(db.classify([{...targets[0],progress:'等MR',expectedProgress:'待验收'}])[0].progress,'等MR');
+  assert.equal(stored()[0],'等MR');
 });
 
 macTest('installed skill entry point writes every progress state and the library returns the same values', t => {
@@ -56,6 +79,7 @@ macTest('installed skill entry point writes every progress state and the library
     return JSON.parse(result.stdout);
   };
   const states = Object.keys(colors);
+  assert.deepEqual(states,editorOptions.slice(1));
   const targets = states.map((_,i) => ({kind:'codex',hostId:'local',id:id.slice(0,-1)+i}));
   const cli = path.join(scripts,'organize.cjs');
   invoke([cli,'apply'],targets.map((item,i) => ({...item,progress:states[i],expectedProgress:null})));
@@ -85,28 +109,32 @@ test('sidebar intersects filters, edits a single progress and ignores unrelated 
   t.after(()=>w.__cst?.stop());
   const tick = () => new Promise(done=>setTimeout(done,30));
   const second = {...local,id:id.slice(0,-1)+'2'}, third = {...local,id:id.slice(0,-1)+'3'};
-  const snapshot = {colors,sessions:[{...local,progress:'待验收'},{...second,progress:'进行中'},{...third,progress:'待验收'}]};
+  const snapshot = {colors,sessions:[{...local,progress:'等验证'},{...second,progress:'进行中'},{...third,progress:'等验证'}]};
   w.__cst.update([{...local,tag:'开发'},{...second,tag:'开发'}],null,{sessions:[],projects:[]},snapshot);
   const pick = (facet,value) => {
     d.querySelector('[data-cstf-facet="'+facet+'"] .cstf-chip').click();
     Array.from(d.querySelectorAll('[role=menuitemradio]')).find(b=>b.title===value).click();
   };
-  pick('tag','开发'); pick('progress','待验收');
+  pick('tag','开发'); pick('progress','等验证');
   const rows = d.querySelectorAll('[data-app-action-sidebar-thread-row]');
-  assert.equal(rows[0].querySelector('.cst-progress').textContent,'待验收');
+  assert.equal(rows[0].querySelector('.cst-progress').textContent,'等验证');
   assert.equal(rows[0].matches('[data-cst-hidden],[data-cst-progress-hidden]'),false);
   assert.ok(rows[1].hasAttribute('data-cst-progress-hidden'));
   assert.ok(rows[2].hasAttribute('data-cst-hidden'));
   assert.match(d.querySelector('aside').textContent,/显示 1 \/ 140/);
   rows[0].querySelector('[data-cst-edit]').click();
   const form = d.querySelector('[data-cst-editor] form');
-  form.querySelector('.cst-progress-select').value = '已有结论';
+  assert.deepEqual(Array.from(form.querySelector('.cst-progress-select').options,o=>o.textContent),editorOptions);
+  form.querySelector('.cst-progress-select').value = 'worktree';
   form.dispatchEvent(new w.Event('submit',{cancelable:true}));
   const {change,token} = w.__cst.poll();
-  assert.deepEqual(JSON.parse(JSON.stringify(change)),{...local,add:[],remove:[],progress:'已有结论',expectedProgress:'待验收'});
-  snapshot.sessions[0].progress='已有结论';
+  assert.deepEqual(JSON.parse(JSON.stringify(change)),{...local,add:[],remove:[],expectedTags:['开发'],progress:'worktree',expectedProgress:'等验证'});
+  snapshot.sessions[0].progress='worktree';
   w.__cst.update([{...local,tag:'开发'}],token,{sessions:[],projects:[]},snapshot);
   assert.equal(d.querySelector('[data-cst-editor]'),null);
+  pick('progress','worktree');
+  assert.equal(rows[0].hasAttribute('data-cst-progress-hidden'),false);
+  assert.match(d.querySelector('aside').textContent,/显示 1 \/ 140/);
   pick('progress','全部进度'); pick('tag','全部标签');
   await tick(); scans=0;
   for (let i=0;i<24;i++) {
