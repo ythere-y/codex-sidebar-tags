@@ -13,6 +13,7 @@
     identity:directIdentity,
     fromHref:titleLinkTarget,
     canNavigate:row => evidence(row) !== invalid,
+    refresh:refreshIdentity,
     onResolved:edit,
   });
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -25,6 +26,28 @@
   const progressFacet = filters.facet({ id:'progress', rank:3, title:'进度', anyLabel:'全部进度' });
   let progressByKey = new Map(), progressColors = {}, progressFilter = '';
   let labels = new Map(), names = [], filter = '', editor, pending, seq = 0;
+  let identityRefresh;
+  function refreshIdentity() {
+    if (identityRefresh) return identityRefresh.promise;
+    const id = ++seq;
+    const promise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (identityRefresh?.id !== id) return;
+        identityRefresh = null;
+        reject(Error('重新读取会话标识超时，请重试。'));
+      }, 5000);
+      identityRefresh = {id, resolve, reject, timer};
+    });
+    identityRefresh.promise = promise;
+    return promise;
+  }
+  function finishIdentityRefresh(id, message) {
+    if (identityRefresh?.id !== id) return;
+    const request = identityRefresh;
+    identityRefresh = null;
+    clearTimeout(request.timer);
+    if (message) request.reject(Error(message)); else request.resolve();
+  }
   const identityHost = globalThis.CodexIdentityHost;
   function scanIdentity(rows) {
     if (!rows) {
@@ -267,6 +290,14 @@
     panel.remove();
     if (focus && button.isConnected) button.focus();
   }
+  function validateEditorTags() {
+    if (!editor) return true;
+    editor.staleTags ||= [...editor.catalog].some(name => !names.includes(name));
+    if (!editor.staleTags) return true;
+    editor.save.disabled = true;
+    editor.status.textContent = '标签已在其他窗口删除或重命名。输入内容已保留，请取消后重新打开编辑。';
+    return false;
+  }
   function edit(row, button) {
     if (pending) return;
     closeEditor();
@@ -274,6 +305,7 @@
     const target = identity(row);
     if (!target) return resolver.open(row, button);
     const selected = new Set(labels.get(target.key) || []);
+    const catalog = new Set(names);
     const panel = element('dialog');
     panel.dataset.cstEditor = '';
     panel.setAttribute('aria-label','编辑标签和进度');
@@ -319,7 +351,7 @@
     if (choices.length) tagPalette(footer, choices, colorEdits);
     visual?.addSessionSettings(form, target);
     panel.append(form); document.body.append(panel);
-    editor = { panel, row, target, button, status, save, cancel };
+    editor = { panel, row, target, button, status, save, cancel, catalog };
     panel.addEventListener('cancel', e => { e.preventDefault(); if (!pending) closeEditor(true); });
     panel.addEventListener('keydown', e => {
       e.stopPropagation();
@@ -328,6 +360,7 @@
     });
     form.onsubmit = e => {
       e.preventDefault();
+      if (!validateEditorTags()) return;
       if (pending || !row.isConnected || identity(row)?.key !== target.key) return closeEditor();
       const chosen = new Set(choices.filter(([, box]) => box.checked).map(([name]) => name));
       if (input.value.trim()) chosen.add(input.value.trim());
@@ -336,6 +369,7 @@
       const progressChanged = progressInput.value !== originalProgress;
       if (!add.length && !remove.length && !colorEdits.size && !progressChanged) return closeEditor(true);
       const change = { host: target.host, id: target.id, add, remove };
+      if (catalog.size) change.expectedTags = [...catalog];
       if (progressChanged) {
         change.progress = progressInput.value || null;
         change.expectedProgress = originalProgress || null;
@@ -442,7 +476,7 @@
     tagFilter.apply([...scopeRows.keys()].map(scope => ({ scope, items:choices })), filter,
       next => { filter = next; render(); });
     const progressChoices = Object.entries(progressColors).map(([name,color]) => ({value:name, label:name, color}));
-    progressChoices.push({value:'未标注', label:'未标注'});
+    progressChoices.unshift({value:'未标注', label:'未标注'});
     progressFacet.apply([...scopeRows.keys()].filter(scope => scopesWithProgress.has(scope) || progressFilter)
       .map(scope => ({scope, items:progressChoices})), progressFilter,
       next => { progressFilter = next; render(); });
@@ -483,7 +517,10 @@
   window.navigation?.addEventListener('currententrychange', changedRoute);
   let lastProjectRefresh = Date.now();
   globalThis.__cst = {
+    identityRefreshed(id) { finishIdentityRefresh(id); },
+    identityRefreshFailed(id, message) { finishIdentityRefresh(id, message || '无法重新读取会话标识，请重试。'); },
     poll() {
+      if (identityRefresh) return {refreshIdentity:identityRefresh.id};
       // A recycled React row can keep identical text and produce no DOM mutation.
       if (unmarkedRows.size && Date.now() - lastProjectRefresh >= 2000) {
         lastProjectRefresh = Date.now();
@@ -530,6 +567,7 @@
         if (accepted.resolve) accepted.resolve();
         else closeEditor(true);
       }
+      validateEditorTags();
       render(identities);
     },
     fail(token, message) {
@@ -540,6 +578,7 @@
       if (editor) {
         for (const field of editor.panel.querySelector('form').elements) field.disabled = false;
         editor.status.textContent = message || '保存失败，请重试。';
+        validateEditorTags();
       }
     },
     stop() {
@@ -549,6 +588,7 @@
       window.removeEventListener('popstate', changedRoute);
       window.removeEventListener('hashchange', changedRoute);
       window.navigation?.removeEventListener('currententrychange', changedRoute);
+      if (identityRefresh) finishIdentityRefresh(identityRefresh.id, '侧栏增强已停止');
       resolver.stop(); visual?.stop(); tagFilter.stop(); progressFacet.stop(); closeEditor();
       pending?.reject?.(Error('侧栏增强已停止'));
       pending = null;

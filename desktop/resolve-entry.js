@@ -4,19 +4,30 @@
   const active = '[aria-current="page"],[data-app-action-sidebar-thread-active="true"]';
   const portal = 'data-above-composer-conversation-id';
   const hidden = '[hidden],[inert],[aria-hidden="true"],dialog,[data-right-panel-composer-overlay-content],[data-browser-sidebar-conversation-id]';
+  const sourceAttributes = ['data-sidebar-chatgpt-conversation-key', 'data-pinned-content-tab-drop-key',
+    'data-app-action-sidebar-thread-id', 'data-app-action-sidebar-thread-host-id', 'data-app-action-sidebar-thread-kind'];
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-  function create({describe, identity, fromHref, onResolved, canNavigate}) {
+  function create({describe, identity, fromHref, onResolved, canNavigate, refresh}) {
     let opened, binding;
     function snapshot(row) {
       if (!row.isConnected) return null;
       const entry = describe(row);
       if (!entry) return null;
-      return { row, title:entry.title, text:entry.title.textContent, link:entry.link };
+      // Native source attributes identify the original row even when absent.
+      // Generated bridge markers are deliberately excluded: retry refreshes them.
+      const sources = sourceAttributes.map(name => {
+        const node = entry.title.closest('[' + name + ']');
+        return {node, name, value:node?.getAttribute(name)};
+      });
+      return { row, parent:row.parentElement, title:entry.title, text:entry.title.textContent,
+        link:entry.link, href:entry.link?.getAttribute('href'), sources };
     }
     function unchanged(before) {
       const now = snapshot(before.row);
-      return now && now.title === before.title && now.text === before.text && now.link === before.link;
+      return now && now.parent === before.parent && now.title === before.title && now.text === before.text &&
+        now.link === before.link && now.href === before.href && before.sources.every(({node,name,value}) =>
+          now.title.closest('[' + name + ']') === node && node?.getAttribute(name) === value);
     }
     function selected({row, title, link}) {
       return [row, title, link, title.closest(active)].some(el => el && row.contains(el) && el.matches(active));
@@ -102,9 +113,11 @@
       if (panel.showModal) panel.showModal(); else panel.open = true;
 
       const blockedMessage = '会话标识还未一致。请等待列表更新后点击重新识别。';
-      if (!canNavigate(row)) { status.textContent = blockedMessage; resolve.textContent = '重新识别'; }
-      let activation;
-      resolve.onclick = () => {
+      let retry = !canNavigate(row);
+      if (retry) { status.textContent = blockedMessage; resolve.textContent = '重新识别'; }
+      let activated = false;
+      const previousKeys = new Set();
+      function attempt() {
         if (!unchanged(before)) {
           status.textContent = '侧栏已更新，请关闭后重新点击该对话的「+」。';
           resolve.disabled = true;
@@ -116,7 +129,12 @@
           onResolved(row,button);
         };
         if (identity(row)) return finish();
-        if (!canNavigate(row)) { status.textContent = blockedMessage; return; }
+        if (!canNavigate(row)) {
+          status.textContent = blockedMessage;
+          resolve.textContent = '重新识别';
+          retry = true;
+          return;
+        }
         const href = before.link?.getAttribute('href');
         if (href != null && (!href || !fromHref(href))) {
           status.textContent = '无法确认此链接指向的会话。请手动打开对话后重试。';
@@ -124,7 +142,13 @@
         }
         const wasSelected = selected(before);
         const initial = pageTarget(row);
-        activation ??= {wasSelected, previousKeys:new Set([initial?.key, fromHref(document.URL)?.key])};
+        if (!activated || !wasSelected || !initial) {
+          previousKeys.add(initial?.key);
+          previousKeys.add(fromHref(document.URL)?.key);
+        }
+        // A previous click can select this row before its composer loads.
+        // Retrying must not turn that old page into evidence for this row.
+        const activation = {wasSelected:wasSelected && !activated, previousKeys:new Set(previousKeys)};
         const started = Date.now();
         const check = () => {
           if (opened !== session) return;
@@ -135,6 +159,7 @@
             status.textContent = blockedMessage;
             resolve.disabled = false;
             resolve.textContent = '重新识别';
+            retry = true;
             return;
           }
           const current = pageTarget(row);
@@ -146,6 +171,7 @@
             status.textContent = '尚未确认该会话的标识。请等待对话加载后重试。';
             resolve.disabled = false;
             resolve.textContent = '重新识别';
+            retry = true;
           }
         };
         if (!wasSelected || !initial) {
@@ -157,6 +183,7 @@
             return;
           }
           if (panel.close && panel.show) { panel.close(); panel.show(); }
+          activated = true;
           trigger.click();
         }
         resolve.disabled = true;
@@ -165,6 +192,23 @@
         document.addEventListener('keydown', interrupt, true);
         session.timer = setInterval(check,100);
         check();
+      }
+      resolve.onclick = () => {
+        if (!retry || !refresh || !unchanged(before)) return attempt();
+        // The main-world bridge can be stale or gone while the isolated
+        // editor survives. Ask the launcher to reinstall it before reading IDs.
+        resolve.disabled = true;
+        status.textContent = '正在重新读取会话标识…';
+        Promise.resolve().then(() => refresh(row)).then(() => {
+          if (opened !== session) return;
+          resolve.disabled = false;
+          attempt();
+        }, error => {
+          if (opened !== session) return;
+          resolve.disabled = false;
+          resolve.textContent = '重新识别';
+          status.textContent = error?.message || '无法重新读取会话标识，请重试。';
+        });
       };
       resolve.focus();
     }

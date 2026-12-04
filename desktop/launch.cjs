@@ -140,6 +140,16 @@ async function syncWindow(client, state, db, shared) {
     state.appliedToken = null;
   }
   const message = await evaluate('globalThis.__cst.poll()');
+  if (Number.isSafeInteger(message?.refreshIdentity) && message.refreshIdentity > 0) {
+    const request = message.refreshIdentity;
+    try {
+      await evaluate(loadProjectBridge(), true);
+      await evaluate(`globalThis.__cst.identityRefreshed(${request})`);
+    } catch (error) {
+      await evaluate(`globalThis.__cst.identityRefreshFailed(${request},${JSON.stringify(error.message)})`);
+    }
+    return;
+  }
   if (message && typeof message === 'object' && Number.isSafeInteger(message.token) && message.token !== state.appliedToken) {
     try {
       if (!message.change || typeof message.change !== 'object') throw Error('无效的侧栏更改消息');
@@ -178,21 +188,98 @@ async function syncWindow(client, state, db, shared) {
     }
   }
 }
-function debugEndpoint(child) {
+const endpointIn = text => /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\w-]+)/.exec(text)?.[1];
+
+function spawnHost(executable, args) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(),'sidebar-tags-host-'));
+  const endpointFile = path.join(directory,'startup.log');
+  const descriptor = fs.openSync(endpointFile,'wx',0o600);
+  let child;
+  try {
+    // A pipe owned by Tags can block or break after Tags exits. The host keeps
+    // its own descriptor; unlinking the file removes it when the host closes it.
+    child = spawn(executable,args,{detached:true,stdio:['ignore','ignore',descriptor]});
+  } catch (error) {
+    fs.rmSync(directory,{recursive:true,force:true});
+    throw error;
+  } finally { fs.closeSync(descriptor); }
+  return {child,endpointFile,cleanup:() => fs.rmSync(directory,{recursive:true,force:true})};
+}
+
+async function endpointFromFile(child, file, signal) {
+  const descriptor = fs.openSync(file,'r');
+  const buffer = Buffer.alloc(8192);
+  let offset = 0, pending = '', failure;
+  const onError = error => { failure = error; };
+  child.on('error',onError);
+  try {
+    const deadline = Date.now()+18000;
+    while (Date.now()<deadline) {
+      signal?.throwIfAborted();
+      if (failure) throw failure;
+      const read = fs.readSync(descriptor,buffer,0,buffer.length,offset);
+      if (read) {
+        offset += read;
+        pending += buffer.toString('utf8',0,read);
+        const end = pending.lastIndexOf('\n');
+        if (end !== -1) {
+          const endpoint = endpointIn(pending.slice(0,end+1));
+          if (endpoint) return endpoint;
+          pending = pending.slice(end+1);
+        }
+        pending = pending.slice(-8192);
+      } else {
+        if (child.exitCode !== null || child.signalCode !== null) throw Error('Codex 在建立调试连接前退出。');
+        await sleep(50,null,{signal});
+      }
+    }
+    throw Error('未获得桌面调试连接。请先完全退出 Codex，再次启动。');
+  } finally {
+    child.off('error',onError);
+    fs.closeSync(descriptor);
+  }
+}
+
+function debugEndpoint(child, signal, file) {
+  if (file) return endpointFromFile(child,file,signal);
   return new Promise((resolve,reject) => {
     const reader = createInterface({input:child.stderr});
     const fail = () => finish(Error('未获得桌面调试连接。请先用 ⌘Q 完全退出 ChatGPT，再次启动。'));
+    const abort = () => finish(Object.assign(Error('侧栏增强已停止'), {name:'AbortError'}));
     const timer = setTimeout(fail,18000);
     function finish(err,url) {
       clearTimeout(timer); reader.off('line',line); child.off('exit',fail); child.off('error',fail);
+      signal?.removeEventListener('abort',abort);
+      reader.close();
+      child.stderr.resume();
       err ? reject(err) : resolve(url);
     }
     function line(s) {
-      const url = /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\w-]+)\s*$/.exec(s)?.[1];
+      const url = endpointIn(s);
       if (url) finish(null,url);
     }
     reader.on('line',line); child.once('exit',fail); child.once('error',fail);
+    signal?.addEventListener('abort',abort,{once:true});
+    if (signal?.aborted) abort();
   });
+}
+
+async function detachWindows(client, states) {
+  let failures = 0;
+  await Promise.all([...states.values()].map(async state => {
+    const guard = expression => `location.protocol === 'app:' && location.host === '-' && window === top ? (${expression}) : null`;
+    if (state.world != null) {
+      try {
+        await client.send('Runtime.evaluate', {contextId:state.world,expression:guard('globalThis.__cst?.stop()'),returnByValue:true},state.session);
+      } catch { failures++; }
+    }
+    try {
+      await client.send('Runtime.evaluate', {expression:guard("document.dispatchEvent(new Event('cst-stop-project-rows'))"),returnByValue:true},state.session);
+    } catch { failures++; }
+    await client.send('Target.detachFromTarget',{sessionId:state.session}).catch(() => {});
+  }));
+  states.clear();
+  return failures;
 }
 function installSkill(keepInstalled = false) {
   const name = 'organize-sidebar-chats';
@@ -240,18 +327,32 @@ async function main() {
   const file = tagsFile();
   fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
   const db = openTags(file);
-  const child = spawn(binary,['--remote-debugging-address=127.0.0.1','--remote-debugging-port=0'],{stdio:['ignore','ignore','pipe']});
-  let ws, stopped = false, supervising = false;
-  const stop = () => { stopped = true; child.kill('SIGTERM'); };
+  const {child,endpointFile,cleanup} = spawnHost(binary,['--remote-debugging-address=127.0.0.1','--remote-debugging-port=0']);
+  const controller = new AbortController();
+  const stop = () => controller.abort();
   process.once('SIGINT',stop); process.once('SIGTERM',stop);
   try {
-    ws = new WebSocket(await debugEndpoint(child));
-    await Promise.race([once(ws,'open'),sleep(6000,null,{ref:false}).then(() => { throw Error('连接桌面调试端口超时'); })]);
-    const client = new Client(ws), states = new Map(), shared = { revision: 0, diagnose:process.argv.includes('--diagnose') };
+    await superviseHost(child,db,controller.signal,endpointFile);
+  } finally {
+    process.removeListener('SIGINT',stop); process.removeListener('SIGTERM',stop);
+    db.close();
+    cleanup();
+  }
+}
+
+async function superviseHost(child, db, signal, endpointFile) {
+  let ws, client;
+  const states = new Map(), shared = {revision:0,diagnose:process.argv.includes('--diagnose')};
+  try {
+    const endpoint = await debugEndpoint(child,signal,endpointFile);
+    if (endpointFile) fs.unlinkSync(endpointFile);
+    ws = new WebSocket(endpoint);
+    await Promise.race([once(ws,'open',{signal}),sleep(6000,null,{ref:false,signal}).then(() => { throw Error('连接桌面调试端口超时'); })]);
+    if (signal.aborted) return;
+    client = new Client(ws);
     console.log('已连接桌面应用，等待可识别的任务或对话。退出应用会同时关闭本次调试端口。');
-    supervising = true;
     let quiet = null;
-    while (!stopped && ws.readyState === WebSocket.OPEN) {
+    while (!signal.aborted && ws.readyState === WebSocket.OPEN) {
       // One slow poll must never end the loop: the app the user is working in
       // only closes when they quit it or interrupt the launcher themselves.
       try {
@@ -263,6 +364,7 @@ async function main() {
           states.delete(id);
         }
         for (const target of targets) {
+          if (signal.aborted) break;
           let state = states.get(target.targetId);
           try {
             if (!state) {
@@ -284,16 +386,23 @@ async function main() {
           console.error('暂时无法读取桌面窗口列表，继续重试：'+e.message);
         }
       }
-      await sleep(650);
+      await sleep(650,null,{signal});
     }
-    if (!stopped) console.error('调试连接已断开。ChatGPT 仍在运行，本次侧栏增强已停止；按 ⌘Q 退出应用即可关闭调试端口。');
+    if (!signal.aborted) console.error('调试连接已断开。Codex 仍在运行；完全退出 Codex 才会关闭调试端口。');
+  } catch (error) {
+    if (!signal.aborted) throw error;
   } finally {
+    if (client && ws.readyState === WebSocket.OPEN) {
+      const failures = await detachWindows(client,states);
+      if (failures) console.error('部分窗口已无法连接；若仍显示标签增强，请在保存工作后重新打开 Codex。');
+    }
     ws?.close();
-    // Leave a running app alone unless the user interrupted us or the
-    // enhancement never started: quitting it would discard unsaved drafts.
-    if ((stopped || !supervising) && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-    db.close();
+    // The user owns the host. Ending the adapter must never discard its drafts.
+    child.unref();
+    child.stdout?.unref?.();
+    child.stderr?.unref?.();
+    if (signal.aborted) console.log('标签增强已移除，Codex 保持运行。完全退出 Codex 才会关闭调试端口。');
   }
 }
 if (require.main === module) main().catch(e => { console.error(e.message); process.exitCode=1; });
-module.exports = { isHost, syncWindow, debugEndpoint, supportedNode };
+module.exports = { isHost, syncWindow, debugEndpoint, supportedNode, detachWindows, superviseHost, spawnHost };

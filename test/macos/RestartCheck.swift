@@ -50,6 +50,8 @@ struct RestartCheck {
         config.activates = false
         let original = try await NSWorkspace.shared.openApplication(at: bundle, configuration: config)
         launcher.open()
+        precondition(!launcher.showingRestart && launches == 0, "opening the library should not restart the host")
+        launcher.requestLaunch()
         precondition(launcher.showingRestart && !original.isTerminated && launches == 0)
         launcher.cancelRestart()
         precondition(!launcher.showingRestart && !original.isTerminated && launches == 0)

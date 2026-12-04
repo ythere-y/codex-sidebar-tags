@@ -3,6 +3,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const progressColors = require('./progress.json');
+const legacyProgress = new Map([
+  ['待下一步', '进行中'], ['受阻', '阻塞'], ['待反馈', '阻塞'],
+  ['待验收', '等验证'], ['已有结论', '完成'], ['已完成', '完成'],
+]);
+
+function canonicalProgress(value) {
+  return legacyProgress.get(value) ?? value;
+}
+
+// The read-only library can open before the launcher migrates the database.
+function progressRow(row) {
+  if (row) row.progress = canonicalProgress(row.progress);
+  return row;
+}
 
 const tagsFile = () => path.join(os.homedir(), 'Library', 'Application Support', 'codex-sidebar-tags', 'tags.sqlite');
 
@@ -26,6 +40,19 @@ function validText(value, limit) {
 
 function validTag(name) {
   return typeof name === 'string' && name.length > 0 && name.length <= 48 && name.trim() === name && !/\p{Cc}/u.test(name);
+}
+
+function validateTagManagement(command) {
+  if (!command || typeof command !== 'object' || Array.isArray(command)) throw Error('需要标签管理命令');
+  const fields = command.action === 'rename' ? ['action', 'name', 'newName']
+    : command.action === 'delete' ? ['action', 'names'] : null;
+  if (!fields) throw Error('未知的标签管理操作');
+  if (Object.keys(command).some(key => !fields.includes(key))) throw Error('标签管理命令含有无法识别的字段');
+  const names = command.action === 'rename' ? [command.name, command.newName] : command.names;
+  if (!Array.isArray(names) || !names.length || names.some(name => !validTag(name))) {
+    throw Error('每个标签须为 1–48 个字符，且不能含控制符或首尾空白');
+  }
+  if (command.action === 'delete' && new Set(names).size !== names.length) throw Error('删除列表含有重复标签');
 }
 
 function checkDatabasePath(file) {
@@ -79,7 +106,7 @@ function inspectClassifications(file, targets) {
     const sessions = targets.map(({host,id}) => ({
       host, id, tags:tags ? tags.all(host, id).map(row => row.tag) : [],
       color:color ? color.get(host, id)?.color ?? null : null,
-      ...(progress && progress.get(host, id)),
+      ...(progress && progressRow(progress.get(host, id))),
     }));
     return {catalog, sessions};
   } finally { db.close(); }
@@ -142,14 +169,27 @@ function openTags(file) {
   const setProgress = db.prepare(`INSERT INTO session_progress VALUES (?,?,?)
     ON CONFLICT(host,id) DO UPDATE SET progress=excluded.progress`);
   const clearProgress = db.prepare('DELETE FROM session_progress WHERE host=? AND id=?');
+  const findTag = db.prepare('SELECT name FROM tags WHERE name=?');
+  const insertTag = db.prepare('INSERT INTO tags(name) VALUES (?)');
+  const renameLinks = db.prepare('UPDATE task_tags SET tag=? WHERE tag=?');
+  const renameTagColor = db.prepare('UPDATE tag_colors SET tag=? WHERE tag=?');
+  const deleteLinks = db.prepare('DELETE FROM task_tags WHERE tag=?');
+  const deleteTag = db.prepare('DELETE FROM tags WHERE name=?');
+
+  transaction(() => {
+    const rename = db.prepare('UPDATE session_progress SET progress=? WHERE progress=?');
+    for (const [oldName, name] of legacyProgress) rename.run(name, oldName);
+  });
 
   function saveProgress(host, id, progress, expected) {
     if (progress === undefined && expected === undefined) return {};
+    progress = canonicalProgress(progress);
+    expected = canonicalProgress(expected);
     if (progress !== null && (typeof progress !== 'string' || !Object.hasOwn(progressColors, progress)))
       throw Error('无效的进度，可选值：' + Object.keys(progressColors).join('、'));
     if (expected !== undefined && expected !== null && (typeof expected !== 'string' || !Object.hasOwn(progressColors, expected)))
       throw Error('无效的原进度');
-    const current = getProgress.get(host, id)?.progress ?? null;
+    const current = canonicalProgress(getProgress.get(host, id)?.progress) ?? null;
     if (current === progress) return {progress:current, progressChanged:false};
     if (expected !== undefined && expected !== current) return {progress:current, progressChanged:false, progressConflict:true};
     if (progress === null) clearProgress.run(host, id);
@@ -206,6 +246,37 @@ function openTags(file) {
     }));
   }
 
+  function manageTags(command) {
+    validateTagManagement(command);
+    return transaction(() => {
+      const names = command.action === 'rename' ? [command.name] : command.names;
+      // Read existence and conflicts while holding the write lock, so another
+      // connection cannot create a destination or remove a source in between.
+      for (const name of names) {
+        if (!findTag.get(name)) throw Error('标签不存在：' + name);
+      }
+      if (command.action === 'rename') {
+        const {name, newName} = command;
+        if (name === newName) return {renamed:{from:name, to:newName}, affectedLinks:0};
+        if (findTag.get(newName)) throw Error('标签已存在：' + newName);
+        // Existing schemas have immediate foreign keys without ON UPDATE
+        // CASCADE. Create the destination before moving its links and color.
+        insertTag.run(newName);
+        const affectedLinks = renameLinks.run(newName, name).changes;
+        renameTagColor.run(newName, name);
+        deleteTag.run(name);
+        return {renamed:{from:name, to:newName}, affectedLinks};
+      }
+      let affectedLinks = 0;
+      for (const name of names) {
+        affectedLinks += deleteLinks.run(name).changes;
+        clearTagColor.run(name);
+        deleteTag.run(name);
+      }
+      return {deleted:[...names], affectedLinks};
+    });
+  }
+
   function patchProject(change) {
     const { key } = change;
     const hasColor = Object.hasOwn(change, 'color');
@@ -225,7 +296,7 @@ function openTags(file) {
 
   function apply(change) {
     if (change.type === 'projectIdentity') return patchProject(change);
-    const { host, id, add, remove, tagColors = [] } = change;
+    const { host, id, add, remove, tagColors = [], expectedTags } = change;
     if (!validTask(host, id)) throw Error('无效的任务标识');
     if (change.type === 'sessionColor') {
       checkColor(change.color);
@@ -237,12 +308,18 @@ function openTags(file) {
     for (const group of [add, remove]) {
       if (!Array.isArray(group) || group.some(name => !validTag(name))) throw Error('每个标签须为 1–48 个字符');
     }
+    if (expectedTags !== undefined && (!Array.isArray(expectedTags) || [...expectedTags].some(name => !validTag(name)))) {
+      throw Error('无效的原标签列表');
+    }
     if (!Array.isArray(tagColors)) throw Error('无效的标签颜色列表');
     for (const item of tagColors) {
       if (!validTag(item?.tag)) throw Error('无效的标签名');
       checkColor(item.color);
     }
     transaction(() => {
+      if (expectedTags?.some(name => !findTag.get(name))) {
+        throw Error('标签列表已更改，请重新打开编辑器。');
+      }
       const result = saveProgress(host, id, change.progress, change.expectedProgress);
       if (result.progressConflict) throw Error('进度已在另一处更新，请重新打开编辑器');
       for (const name of remove) unlink.run(host, id, name);
@@ -254,12 +331,12 @@ function openTags(file) {
     });
   }
   return {
-    apply, classify,
+    apply, classify, manageTags,
     dataVersion: () => version.get().data_version,
     rows: () => list.all(),
     identities: () => ({ projects:listProjects.all(), sessions:listSessions.all() }),
-    progressSnapshot: () => ({colors:progressColors, sessions:listProgress.all()}),
+    progressSnapshot: () => ({colors:progressColors, sessions:listProgress.all().map(progressRow)}),
     close: () => db.close(),
   };
 }
-module.exports = { openTags, tagsFile, inspectClassifications, validTask };
+module.exports = { openTags, tagsFile, inspectClassifications, validTask, validateTagManagement };
