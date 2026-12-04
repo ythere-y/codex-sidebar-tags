@@ -6,6 +6,8 @@ dist/
 *.sqlite-shm
 *.sqlite-journal
 *.jsonl
+*.jsonl.*
+*.bundle
 *.dmg
 *.zip
 *.app/
@@ -16,3 +18,8 @@ dist/
 *.p12
 *.cer
 *.mobileprovision
+
+# Keep local handoffs and private working material outside published sources.
+/HANDOFF.md
+/local/
+/.local/
