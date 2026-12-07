@@ -40,13 +40,14 @@ function loadProjectBridge() {
       const scan = (${source});
       const refresh = () => scan();
       const verify = event => {
-        if (event.target instanceof Element && event.target.matches('[role=listitem], .sidebar-item, [data-sidebar-cycle-item]')) scan(event.target);
+        if (event.target instanceof Element && event.target.matches('[role=listitem], .sidebar-item, [data-sidebar-cycle-item], [data-app-action-sidebar-thread-row]')) scan(event.target);
       };
       const stop = () => {
         document.removeEventListener('cst-verify-project-row', verify, true);
         document.removeEventListener('cst-refresh-project-rows', refresh);
-        document.querySelectorAll('[data-cst-project-chat-id],[data-cst-chat-id-conflict]').forEach(row => {
+        document.querySelectorAll('[data-cst-project-chat-id],[data-cst-codex-thread-id],[data-cst-chat-id-conflict]').forEach(row => {
           row.removeAttribute('data-cst-project-chat-id');
+          row.removeAttribute('data-cst-codex-thread-id');
           row.removeAttribute('data-cst-chat-id-conflict');
         });
       };
