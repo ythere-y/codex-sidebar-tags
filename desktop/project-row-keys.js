@@ -2,6 +2,7 @@
 // from an Electron sidebar link. The editor and storage stay isolated.
 (function readProjectRowKeys(onlyRow) {
   const marker = 'data-cst-project-chat-id';
+  const codexMarker = 'data-cst-codex-thread-id';
   const conflictMarker = 'data-cst-chat-id-conflict';
   const conflict = Symbol('inconsistent row identity');
   const listItem = '[role="listitem"]';
@@ -105,8 +106,31 @@
     return ids.size > 1 ? conflict : ids.values().next().value ?? null;
   }
 
+  function codexId(row) {
+    const key = row.getAttribute('data-app-action-sidebar-thread-id');
+    const host = row.getAttribute('data-app-action-sidebar-thread-host-id');
+    if (row.getAttribute('data-app-action-sidebar-thread-kind') !== 'local' || !host?.trim() ||
+        !key?.startsWith('local:client-new-thread:') || !normalize(key.slice(24))) return null;
+    const limit = row.parentElement?.closest(listItem + ',' + sidebar);
+    return currentId(row, fiber => {
+      // The shell keeps the client key for list stability after creating the
+      // thread. Its owning row component carries the actual conversation ID.
+      // Read only that row's committed mapping, retaining the exact host/key.
+      for (let owner = fiber.return, depth = 0; owner && depth < 48; owner = owner.return, depth++) {
+        if ([3,4].includes(owner.tag) || owner.stateNode === limit) break;
+        const props = owner.memoizedProps;
+        if (!props || !Object.hasOwn(props,'sidebarThreadKey')) continue;
+        if (props.sidebarThreadKey !== key || props.hostId !== host || props.isAeonThread !== false) return conflict;
+        return normalize(props.conversationId);
+      }
+      return null;
+    });
+  }
+
   function read(row) {
-    if (!row.isConnected || !row.closest(sidebar) || row.closest(codex) || row.querySelector(codex)) return null;
+    if (!row.isConnected || !row.closest(sidebar)) return null;
+    if (row.matches(codex)) return codexId(row);
+    if (row.closest(codex) || row.querySelector(codex)) return null;
     const isItem = row.matches(listItem);
     if (!isItem && (!row.matches(nativeRow) || row.closest(listItem))) return null;
     const title = row.querySelector('[data-thread-title]');
@@ -136,9 +160,12 @@
   function refresh(row) {
     const id = read(row);
     const confirmed = typeof id === 'string';
+    const target = row.matches(codex) ? codexMarker : marker;
     if (confirmed) {
-      if (row.getAttribute(marker) !== id) row.setAttribute(marker,id);
-    } else if (row.hasAttribute(marker)) row.removeAttribute(marker);
+      if (row.getAttribute(target) !== id) row.setAttribute(target,id);
+    } else if (row.hasAttribute(target)) row.removeAttribute(target);
+    const obsolete = target === marker ? codexMarker : marker;
+    if (row.hasAttribute(obsolete)) row.removeAttribute(obsolete);
     row.toggleAttribute(conflictMarker,id === conflict);
     return Number(confirmed);
   }
@@ -146,8 +173,8 @@
     return onlyRow?.nodeType === 1 && onlyRow.ownerDocument === document ? refresh(onlyRow) : 0;
   }
   let count = 0;
-  for (const row of document.querySelectorAll(':is(' + sidebar + ') :is(' + listItem + ',' + nativeRow + '),[' + marker + '],[' + conflictMarker + ']')) {
-    if (row.matches(listItem) || !row.closest(listItem) || row.hasAttribute(marker) || row.hasAttribute(conflictMarker)) count += refresh(row);
+  for (const row of document.querySelectorAll(':is(' + sidebar + ') :is(' + listItem + ',' + nativeRow + ',' + codex + '),[' + marker + '],[' + codexMarker + '],[' + conflictMarker + ']')) {
+    if (row.matches(codex) || row.matches(listItem) || !row.closest(listItem) || row.hasAttribute(marker) || row.hasAttribute(codexMarker) || row.hasAttribute(conflictMarker)) count += refresh(row);
   }
   return count;
 })

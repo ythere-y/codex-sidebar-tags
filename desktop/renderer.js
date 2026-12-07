@@ -5,6 +5,7 @@
   const codexRow = '[' + prefix + 'row]';
   const chatKey = 'data-sidebar-chatgpt-conversation-key';
   const projectChatId = 'data-cst-project-chat-id';
+  const codexThreadId = 'data-cst-codex-thread-id';
   const sidebar = '[data-app-action-sidebar-scroll], [data-sidebar-navigation-root], [data-app-shell-page-sidebar], [data-sidebar-project-container-id]';
   const rowAdapter = globalThis.CodexSidebarRows;
   const invalid = Symbol('conflicting identity');
@@ -109,6 +110,11 @@
           signals.push(target('@codex-cloud', raw));
         } else if (kind === 'local' && raw.startsWith('local:') && uuid.test(raw.slice(6)) && host?.trim()) {
           signals.push(target(host, raw.slice(6)));
+        } else if (kind === 'local' && raw.startsWith('local:client-new-thread:') && uuid.test(raw.slice(24)) && host?.trim()) {
+          codex.dispatchEvent(new Event('cst-verify-project-row', {bubbles:true}));
+          const id = codex.getAttribute(codexThreadId);
+          if (codex.hasAttribute('data-cst-chat-id-conflict') || !id || !uuid.test(id)) return invalid;
+          signals.push(target(host,id));
         } else return invalid;
       }
     } else {
@@ -510,7 +516,7 @@
     frame = window.requestAnimationFrame(() => { frame = null; render(); });
   });
   const observation = {subtree:true,childList:true,attributes:true,
-    attributeFilter:['kind','id','host-id','row'].map(s => prefix+s).concat('data-thread-title','data-app-action-sidebar-scroll',chatKey,projectChatId,'data-cst-chat-id-conflict','href',rowAdapter.observedAttributes,'data-interactive-row-link','data-sidebar-cycle-item',identityHost?.observedAttributes || [])};
+    attributeFilter:['kind','id','host-id','row'].map(s => prefix+s).concat('data-thread-title','data-app-action-sidebar-scroll',chatKey,projectChatId,codexThreadId,'data-cst-chat-id-conflict','href',rowAdapter.observedAttributes,'data-interactive-row-link','data-sidebar-cycle-item',identityHost?.observedAttributes || [])};
   const changedRoute = () => render();
   window.addEventListener('popstate', changedRoute);
   window.addEventListener('hashchange', changedRoute);
